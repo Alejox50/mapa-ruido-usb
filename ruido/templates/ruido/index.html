@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mapa de ruido - USB Salento</title>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; padding: 20px; background: #f6f7f9; color: #222; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    .nota { color: #666; font-size: 13px; margin-bottom: 16px; }
+    .barra { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+    select { padding: 6px; font-size: 14px; }
+    .panel { background: #fff; border-radius: 8px; padding: 12px; margin-bottom: 16px;
+             box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+    /* NUEVO: herramientas, alertas */
+    .fila { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+    .btn { padding: 6px 12px; font-size: 14px; border: 1px solid #bbb; border-radius: 6px;
+           background: #f2f3f5; color: #222; cursor: pointer; text-decoration: none; }
+    .btn:hover { background: #e6e8eb; }
+    .estado { margin-top: 10px; font-size: 14px; min-height: 18px; }
+    #alertas { margin-top: 8px; font-size: 14px; }
+    #alertas div { padding: 4px 0; color: #b42318; }
+  </style>
+</head>
+<body>
+  {% csrf_token %}
+  <h1>Mapa de ruido - Bloque de 6 pisos, USB Salento</h1>
+  <div class="nota">Datos sintéticos generados con un modelo de propagación simplificado. Las mediciones reales que subas reemplazan a los sintéticos en esas horas.</div>
+
+  <div class="barra">
+    <label>Fecha y hora: <select id="hora"></select></label>
+    <label>Piso (serie horaria):
+      <select id="piso">
+        <option>1</option><option>2</option><option selected>3</option>
+        <option>4</option><option>5</option><option>6</option>
+      </select>
+    </label>
+  </div>
+
+  <!-- NUEVO: mediciones reales y exportación -->
+  <div class="panel">
+    <strong>Mediciones reales y exportación</strong>
+    <div class="fila">
+      <input type="file" id="archivo" accept=".csv">
+      <button class="btn" id="btnSubir">Subir mediciones</button>
+      <a href="/api/plantilla/">Descargar plantilla CSV</a>
+    </div>
+    <div class="fila">
+      <a class="btn" href="/api/exportar/">Exportar CSV</a>
+      <a class="btn" href="/api/exportar/?excel=1">Exportar para Excel (es)</a>
+      <button class="btn" id="btnRecalcular">Recalcular resúmenes</button>
+    </div>
+    <div class="estado" id="estado"></div>
+  </div>
+
+  <div class="panel"><div id="mapa"></div></div>
+  <div class="panel"><div id="barras"></div></div>
+
+  <!-- NUEVO: alertas -->
+  <div class="panel">
+    <label>Alertas: piso sobre el límite durante al menos
+      <select id="horasAlerta">
+        <option>2</option><option selected>3</option><option>4</option><option>6</option>
+      </select> horas seguidas
+    </label>
+    <div id="alertas"></div>
+  </div>
+
+  <div class="panel"><div id="serie"></div></div>
+
+<script>
+async function cargarHoras() {
+  const r = await fetch('/api/horas/');
+  const horas = await r.json();
+  const sel = document.getElementById('hora');
+  horas.forEach(function (h) {
+    const o = document.createElement('option');
+    o.value = h.valor;
+    o.textContent = h.texto;
+    sel.appendChild(o);
+  });
+  sel.value = horas[Math.floor(horas.length / 2)].valor;
+  sel.onchange = actualizarMapa;
+  document.getElementById('piso').onchange = actualizarSerie;
+  actualizarMapa();
+  actualizarSerie();
+}
+
+async function actualizarMapa() {
+  const hora = document.getElementById('hora').value;
+  const r = await fetch('/api/mapa/?hora=' + encodeURIComponent(hora));
+  const d = await r.json();
+
+  // CAMBIO: malla fija 6 x 6; si falta un punto (datos reales parciales) queda hueco
+  const pisos = [1, 2, 3, 4, 5, 6], nums = [1, 2, 3, 4, 5, 6];
+  const xPorNumero = {};
+  d.puntos.forEach(function (q) { xPorNumero[q.numero] = q.x; });
+  const xs = nums.map(function (n) {
+    return xPorNumero[n] !== undefined ? xPorNumero[n] : +((n - 1) * 8.37).toFixed(2);
+  });
+  let hayHuecos = false;
+  const z = pisos.map(function (p) {
+    return nums.map(function (n) {
+      const q = d.puntos.find(function (q) { return q.piso === p && q.numero === n; });
+      if (!q) hayHuecos = true;
+      return q ? q.leq : null;
+    });
+  });
+
+  Plotly.newPlot('mapa', [{
+    type: 'heatmap', x: xs, y: pisos, z: z,
+    zmin: 30, zmax: 80, zsmooth: hayHuecos ? false : 'best',
+    colorscale: [[0, '#2ca25f'], [0.5, '#ffeb3b'], [1, '#d73027']],
+    colorbar: { title: 'dB(A)' },
+    hovertemplate: 'x=%{x} m<br>Piso %{y}<br>%{z} dB<extra></extra>'
+  }], {
+    title: 'Leq por posición y piso',
+    xaxis: { title: 'Posición en la línea (m)' },
+    yaxis: { title: 'Piso', dtick: 1 },
+    margin: { t: 50 }
+  }, { responsive: true });
+
+  Plotly.newPlot('barras', [{
+    type: 'bar',
+    x: d.leq_piso.map(function (q) { return 'Piso ' + q.piso; }),
+    y: d.leq_piso.map(function (q) { return q.leq; }),
+    marker: { color: d.leq_piso.map(function (q) {
+      return q.leq > d.limite ? '#d73027' : '#2ca25f'; }) }
+  }], {
+    title: 'Leq por piso (límite ' + d.limite + ' dB)',
+    yaxis: { title: 'dB(A)', range: [30, 80] },
+    shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1,
+               y0: d.limite, y1: d.limite,
+               line: { color: 'red', dash: 'dash' } }],
+    margin: { t: 50 }
+  }, { responsive: true });
+}
+
+async function actualizarSerie() {
+  const piso = document.getElementById('piso').value;
+  const r = await fetch('/api/serie/?piso=' + piso);
+  const d = await r.json();
+  const trazas = d.series.map(function (s) {
+    return { type: 'scatter', mode: 'lines', name: 'P' + s.numero, x: s.horas, y: s.leq };
+  });
+  Plotly.newPlot('serie', trazas, {
+    title: 'Piso ' + piso + ': Leq horario por punto',
+    yaxis: { title: 'dB(A)' }, margin: { t: 50 }
+  }, { responsive: true });
+}
+
+/* ---------- NUEVO: subida, recálculo y alertas ---------- */
+function csrf() {
+  return document.querySelector('[name=csrfmiddlewaretoken]').value;
+}
+
+function mostrarEstado(texto, ok) {
+  const e = document.getElementById('estado');
+  e.textContent = texto;
+  e.style.color = ok ? '#1a7f4b' : '#b42318';
+}
+
+async function refrescarTodo() {
+  document.getElementById('hora').innerHTML = '';
+  await cargarHoras();
+  cargarAlertas();
+}
+
+async function subirArchivo() {
+  const f = document.getElementById('archivo').files[0];
+  if (!f) { mostrarEstado('Elige un archivo CSV primero.', false); return; }
+  const fd = new FormData();
+  fd.append('archivo', f);
+  mostrarEstado('Subiendo y procesando…', true);
+  try {
+    const r = await fetch('/api/subir/', { method: 'POST', headers: { 'X-CSRFToken': csrf() }, body: fd });
+    const d = await r.json();
+    if (!r.ok) { mostrarEstado(d.error || 'Error al subir el archivo.', false); return; }
+    mostrarEstado('Listo: ' + d.insertadas + ' mediciones cargadas, ' + d.reemplazadas +
+                  ' sintéticas reemplazadas, ' + d.descartadas + ' filas descartadas.', true);
+    await refrescarTodo();
+  } catch (e) {
+    mostrarEstado('Error inesperado al subir el archivo.', false);
+  }
+}
+
+async function recalcular() {
+  mostrarEstado('Recalculando…', true);
+  try {
+    const r = await fetch('/api/recalcular/', { method: 'POST', headers: { 'X-CSRFToken': csrf() } });
+    const d = await r.json();
+    mostrarEstado('Resúmenes recalculados: ' + d.resumenes + '.', true);
+    await refrescarTodo();
+  } catch (e) {
+    mostrarEstado('Error al recalcular.', false);
+  }
+}
+
+async function cargarAlertas() {
+  const h = document.getElementById('horasAlerta').value;
+  const r = await fetch('/api/alertas/?horas=' + h);
+  const d = await r.json();
+  const caja = document.getElementById('alertas');
+  caja.innerHTML = '';
+  if (d.alertas.length === 0) {
+    caja.textContent = 'Sin alertas: ningún piso supera el límite durante ' + h + ' horas seguidas.';
+    return;
+  }
+  d.alertas.slice(0, 30).forEach(function (a) {
+    const p = document.createElement('div');
+    p.textContent = 'Piso ' + a.piso + ': ' + a.desde + ' a ' + a.hasta +
+                    ' (' + a.horas + ' h, máx. ' + a.leq_max + ' dB)';
+    caja.appendChild(p);
+  });
+  if (d.alertas.length > 30) {
+    const p = document.createElement('div');
+    p.textContent = '… y ' + (d.alertas.length - 30) + ' alertas más (usa Exportar CSV para verlas todas).';
+    caja.appendChild(p);
+  }
+}
+
+document.getElementById('btnSubir').onclick = subirArchivo;
+document.getElementById('btnRecalcular').onclick = recalcular;
+document.getElementById('horasAlerta').onchange = cargarAlertas;
+
+cargarHoras();
+cargarAlertas();
+</script>
+</body>
+</html>
